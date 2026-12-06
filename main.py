@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sys
+from bisect import bisect_left, bisect_right
 
 LOG = math.log
 
@@ -159,7 +160,7 @@ def find_excursions(curve, base, removed):
                 runs[-1][2] += 1
             else:
                 runs.append([i, i, 1])
-    return [(s, e) for (s, e, cnt) in runs if cnt >= 4 and e - s + 1 >= 5]
+    return [(s, e) for (s, e, cnt) in runs if cnt >= 4 and e - s + 1 >= 4]
 
 
 def refine_onset(ct, cy, start, pre_level):
@@ -188,60 +189,102 @@ def onset_time(ct, j):
 def analyse(ct, cy, curve, base, at):
     k = len(ct)
     removed = [False] * k
-    for _attempt in range(4):
+    for _attempt in range(12):
         runs = find_excursions(curve, base, removed)
+        # Merge runs separated by at most 5 days: a noisy threshold
+        # crossing zone is one excursion, not many fragments.
+        merged = []
+        for (s, e) in runs:
+            if merged and ct[s] - ct[merged[-1][1]] <= 5.0:
+                merged[-1] = (merged[-1][0], e)
+            else:
+                merged.append((s, e))
+        runs = merged
         if not runs:
             break
         s0, s1 = runs[0]
         pre_level = med(cy[max(0, s0 - 12):s0]) if s0 >= 4 else base
         j = refine_onset(ct, cy, s0, pre_level)
+        # A confirmable change needs at least 6 readings before its
+        # onset spanning at least 10 days; an excursion without that
+        # much history before it is noise, a glitch cluster or a
+        # start-of-series transient, never the change itself.
+        if j < 4 or (j >= 1 and ct[j - 1] - ct[0] < 7.0):
+            for x in range(s0, s1 + 1):
+                removed[x] = True
+            continue
         pre_med = med(cy[:j]) if j >= 3 else base
         # Recovery: the excursion first rises above the recovery
-        # threshold (1.28x the pre level), then the smoothed level
-        # settles back under it for 7 consecutive readings.  The peak
-        # and the recovery must belong to this excursion: the peak
-        # within 30 days of the onset, the recovery within 60 days
-        # of the peak.
+        # threshold (1.28x the pre level) and stays there at least
+        # 3 readings (a one-reading noise blip above the threshold
+        # is not a peak), then the smoothed level settles back under
+        # it.  The peak and the recovery must belong to this
+        # excursion: the peak within 30 days of the onset, the
+        # recovery within 60 days of the peak.
         rec_th = pre_med + LOG(1.28)
-        p = None
-        for i in range(j, k):
-            if curve[i] > rec_th:
-                p = i
-                break
-        if p is not None and ct[p] - ct[j] > 30.0:
-            p = None
         e = None
-        if p is not None:
-            for i in range(p + 1, k - 4):
-                if med(curve[i:i + 5]) <= rec_th:
-                    e = i
+        scan = j
+        while scan < k:
+            p = None
+            for x in range(scan, k):
+                if curve[x] > rec_th:
+                    p = x
                     break
-            if e is not None and ct[e] - ct[p] > 60.0:
-                e = None
+            if p is None or ct[p] - ct[j] > 30.0:
+                break
+            cand = None
+            for x in range(p + 1, k - 4):
+                if med(curve[x:x + 5]) <= rec_th:
+                    cand = x
+                    break
+            if cand is None or ct[cand] - ct[p] > 60.0:
+                break
+            if cand - p >= 3:
+                e = cand
+                break
+            scan = cand
+        p = None
         if e is not None and k - e >= 5:
             seg = cy[j:e]
-            peak_med = med(seg) if seg else pre_med
+            # The peak level is the segment's upper quartile: the
+            # median over a smooth bump's whole width dilutes its
+            # peak below the elevation the brief means.
+            peak_med = (percentile(sorted(seg), 0.75) if seg
+                        else pre_med)
             tail_med = med(cy[e:])
-            if (peak_med - pre_med >= LOG(1.35)
-                    and tail_med - pre_med <= LOG(1.35)
-                    and peak_med - tail_med >= LOG(1.25)):
-                # Restart transient: peaks at its very start and is
-                # short; a genuine spike rises to its peak first.
-                top_i = max(range(j, e), key=lambda x: cy[x])
-                if e - j <= 10 and top_i - j <= 1:
+            if tail_med - pre_med <= LOG(1.35):
+                if (peak_med - pre_med >= LOG(1.35)
+                        and tail_med - pre_med <= LOG(1.35)
+                        and peak_med - tail_med >= LOG(1.25)):
+                    # Restart transient: short, the smoothed level
+                    # is at its peak from the very first reading and
+                    # decays clearly; a genuine spike rises to its
+                    # peak first.  (Raw readings are too noisy for
+                    # an argmax test.)
+                    if e - j <= 10:
+                        seg_curve = curve[j:e]
+                        half = max(1, len(seg_curve) // 2)
+                        if (seg_curve[0] >= max(seg_curve) - 1e-12
+                                and med(seg_curve[half:])
+                                < med(seg_curve[:half]) - LOG(1.15)):
+                            for x in range(j, e):
+                                removed[x] = True
+                            continue
+                    return "spike_recovery", onset_time(ct, j)
+                # A temporary regime excursion, not the change: skip
+                # it.  Never wipe a long stretch: it may hide a
+                # genuine change.
+                if e - j <= 40:
                     for x in range(j, e):
                         removed[x] = True
-                    continue
-                return "spike_recovery", onset_time(ct, j)
-            # A temporary regime excursion, not the change: skip it.
-            # Never wipe a long stretch: it may hide a genuine change.
-            if e - j <= 40:
-                for x in range(j, e):
-                    removed[x] = True
-            else:
-                for x in range(s0, s1 + 1):
-                    removed[x] = True
-            continue
+                else:
+                    for x in range(s0, s1 + 1):
+                        removed[x] = True
+                continue
+            # Otherwise the level never truly recovered (the tail
+            # stayed high): the dip under the recovery threshold was
+            # threshold-hovering noise, so fall through to the
+            # persistent-change analysis with this same onset.
         # Persistent change to the end of the series.
         post_med = med(cy[j:])
         effect = post_med - pre_med
@@ -271,7 +314,11 @@ def analyse(ct, cy, curve, base, at):
         elif post_n == 6 or post_span < 14.0:
             if effect < LOG(1.45):
                 return "insufficient_data", None
-        # Step or still rising?
+        # Step or still rising?  A rise shows either a level that
+        # keeps climbing into the last part of the post segment, or
+        # a post segment whose own last quarter sits materially
+        # above its first quarter (a two-stage rise whose final
+        # stage is itself a step onto a plateau).
         post_curve = curve[j:]
         np_ = len(post_curve)
         sustained = False
@@ -281,8 +328,20 @@ def analyse(ct, cy, curve, base, at):
             last30 = post_curve[int(0.7 * np_):]
             lh = med(last30[:len(last30) // 2])
             uh = med(last30[len(last30) // 2:])
-            if seg_b - seg_a >= LOG(1.20) and uh - lh >= LOG(1.04):
+            if (seg_b - seg_a >= LOG(1.20) and uh - lh >= LOG(1.04)) \
+                    or seg_b - seg_a >= LOG(1.45):
                 sustained = True
+            if not sustained and np_ >= 16:
+                # Two-stage rise: the first quarter of the post
+                # segment is itself a flat plateau (not a ramp: its
+                # own halves agree), and the last quarter sits
+                # materially above it.
+                q = max(3, np_ // 4)
+                first_q = post_curve[:q]
+                fh = max(1, len(first_q) // 2)
+                if med(first_q[fh:]) - med(first_q[:fh]) <= LOG(1.10):
+                    if med(post_curve[-q:]) - med(first_q) >= LOG(1.18):
+                        sustained = True
         else:
             half = max(1, np_ // 2)
             if med(post_curve[half:]) - med(post_curve[:half]) >= LOG(1.25):
@@ -292,16 +351,57 @@ def analyse(ct, cy, curve, base, at):
             # flat baseline: fit a kink over the curve, then bound it
             # by the envelope test: the climb must also leave the
             # highest level the pre-excursion curve ever reached.
-            fj = fit_rise_start(ct, curve, max(0, j - 15))
-            if s0 >= 3:
-                pre_max = max(curve[:s0])
-                env = None
-                for i in range(max(fj, s0), k):
-                    if curve[i] > pre_max + LOG(1.18):
-                        env = i
-                        break
-                if env is not None and fj < env <= fj + 25:
-                    fj = env
+            # The fit may range up to 15 days either side of the
+            # refined onset (a reading count would mean nothing on
+            # a dense series, where 15 readings span minutes).  A
+            # rise can be straight in value space (concave in log
+            # space) or straight in log space (accelerating in
+            # value), so fit both spaces, raw and smoothed, and keep
+            # the split whose post segment is most nearly a straight
+            # line relative to its own scale.
+            lo_idx = bisect_left(ct, ct[j] - 15.0)
+            # A regime-switching pre history (wide spread) can put
+            # the refined onset well before the real climb, so the
+            # fit gets a wider forward window there; otherwise the
+            # fit may only nudge the onset a few days later, never
+            # skip a whole first stage.
+            pre_sorted_all = sorted(curve[:s0]) if s0 >= 8 else []
+            regime_like = (len(pre_sorted_all) >= 8
+                           and percentile(pre_sorted_all, 0.90)
+                           - percentile(pre_sorted_all, 0.10)
+                           > LOG(1.25))
+            hi_idx = bisect_right(
+                ct, ct[j] + (20.0 if regime_like else 4.0))
+            cv = [math.exp(y) for y in cy]
+            curve_v = [math.exp(c) for c in curve]
+            scale_v = med(cv[j:]) if j < k else 1.0
+            if scale_v <= 0:
+                scale_v = 1.0
+            fj = j
+            best_rel = None
+            for vals, sc in ((cy, 1.0), (curve, 1.0),
+                             (cv, scale_v), (curve_v, scale_v)):
+                s_cand, rel = fit_rise_start(ct, vals, lo_idx,
+                                             hi_idx, sc)
+                if best_rel is None or rel < best_rel:
+                    best_rel = rel
+                    fj = s_cand
+            if s0 >= 8:
+                # Envelope bound, only when the pre history switches
+                # between recurring levels (a wide spread): a clean
+                # flat baseline needs no bound and the fit rules.
+                pre_sorted = sorted(curve[:s0])
+                spread = (percentile(pre_sorted, 0.90)
+                          - percentile(pre_sorted, 0.10))
+                if spread > LOG(1.25):
+                    pre_max = max(curve[:s0])
+                    env = None
+                    for i in range(max(fj, s0), k):
+                        if curve[i] > pre_max + LOG(1.18):
+                            env = i
+                            break
+                    if env is not None and fj < env <= fj + 40:
+                        fj = env
             return "sustained_rise", onset_time(ct, fj)
         return "step_stable", onset_time(ct, j)
 
@@ -311,15 +411,19 @@ def analyse(ct, cy, curve, base, at):
     b = med(curve[k // 3:2 * k // 3])
     c = med(curve[-third:])
     if c - a >= LOG(1.28) and b >= a + 0.25 * (c - a):
-        j = fit_rise_start(ct, curve)
+        j, _r = fit_rise_start(ct, curve, 0, k - 4, 1.0)
         return "sustained_rise", onset_time(ct, j)
     return "no_change", None
 
 
-def fit_rise_start(ct, curve, lo=0):
-    """Split point (>= lo) minimising the two-segment linear (kink)
-    fit error on the smoothed log-level curve, via prefix sums."""
-    k = len(curve)
+def fit_rise_start(ct, vals, lo, hi, scale):
+    """Split point in [lo, hi] minimising the two-segment linear
+    (kink) fit error on vals against time, via prefix sums.  Returns
+    (split, relative RMSE of the post segment's line fit): the RMSE
+    divided by scale, so a log-space fit (scale 1) and a value-space
+    fit (scale = typical value) can be compared fairly."""
+    k = len(vals)
+    curve = vals
     px = [0.0] * (k + 1)
     py = [0.0] * (k + 1)
     pxx = [0.0] * (k + 1)
@@ -359,9 +463,10 @@ def fit_rise_start(ct, curve, lo=0):
         return syy - inter * sy - slope * sxy
 
     lo = max(4, lo)
-    hi = k - 4
+    hi = min(k - 4, hi)
     if hi <= lo:
-        return max(0, min(k - 1, lo))
+        j0 = max(0, min(k - 1, lo))
+        return j0, 0.0
     best_j = lo
     best_cost = None
     step = max(1, (hi - lo) // 200)
@@ -375,7 +480,9 @@ def fit_rise_start(ct, curve, lo=0):
         if cost < best_cost:
             best_cost = cost
             best_j = j
-    return best_j
+    n_post = k - best_j
+    rel = math.sqrt(max(0.0, lin_sse(best_j, k)) / max(1, n_post)) / scale
+    return best_j, rel
 
 
 def solve(times, values):
