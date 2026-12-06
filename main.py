@@ -223,7 +223,7 @@ def analyse(ct, cy, curve, base, at):
             peak_med = med(seg) if seg else pre_med
             tail_med = med(cy[e:])
             if (peak_med - pre_med >= LOG(1.35)
-                    and tail_med - pre_med <= LOG(1.28)
+                    and tail_med - pre_med <= LOG(1.35)
                     and peak_med - tail_med >= LOG(1.25)):
                 # Restart transient: peaks at its very start and is
                 # short; a genuine spike rises to its peak first.
@@ -289,8 +289,19 @@ def analyse(ct, cy, curve, base, at):
                 sustained = True
         if sustained:
             # The onset of a rise is where the final climb leaves the
-            # flat baseline: fit flat-then-linear over the curve.
+            # flat baseline: fit a kink over the curve, then bound it
+            # by the envelope test: the climb must also leave the
+            # highest level the pre-excursion curve ever reached.
             fj = fit_rise_start(ct, curve, max(0, j - 15))
+            if s0 >= 3:
+                pre_max = max(curve[:s0])
+                env = None
+                for i in range(max(fj, s0), k):
+                    if curve[i] > pre_max + LOG(1.18):
+                        env = i
+                        break
+                if env is not None and fj < env <= fj + 25:
+                    fj = env
             return "sustained_rise", onset_time(ct, fj)
         return "step_stable", onset_time(ct, j)
 
