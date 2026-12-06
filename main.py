@@ -176,7 +176,12 @@ def refine_onset(ct, cy, start, pre_level):
         if cy[j] > thr:
             nxt = cy[j:j + 5]
             if len(nxt) < 2 or med(nxt) > med_thr:
-                return j
+                # A noise cluster regresses within a few readings;
+                # a genuine departure is still elevated ten
+                # readings on.
+                nxt10 = cy[j:j + 10]
+                if len(nxt10) < 4 or med(nxt10) > pre_level + LOG(1.08):
+                    return j
     return start
 
 
@@ -214,6 +219,21 @@ def analyse(ct, cy, curve, base, at):
                 removed[x] = True
             continue
         pre_med = med(cy[:j]) if j >= 3 else base
+        # The readings immediately after the onset must already be
+        # elevated; if they sit at the pre level, the excursion was a
+        # noise cluster, not the change.  But the refined onset can
+        # sit a few readings before the excursion's own start on a
+        # regime flicker: retry from the excursion start before
+        # discarding the whole excursion.
+        imm = cy[j:min(k, j + 8)]
+        if imm and med(imm) - pre_med < LOG(1.08) and j < s0:
+            j = s0
+            pre_med = med(cy[:j]) if j >= 3 else base
+            imm = cy[j:min(k, j + 8)]
+        if imm and med(imm) - pre_med < LOG(1.08):
+            for x in range(s0, s1 + 1):
+                removed[x] = True
+            continue
         # Recovery: the excursion first rises above the recovery
         # threshold (1.28x the pre level) and stays there at least
         # 3 readings (a one-reading noise blip above the threshold
@@ -252,28 +272,36 @@ def analyse(ct, cy, curve, base, at):
             peak_med = (percentile(sorted(seg), 0.75) if seg
                         else pre_med)
             tail_med = med(cy[e:])
-            if tail_med - pre_med <= LOG(1.35):
-                if (peak_med - pre_med >= LOG(1.35)
-                        and tail_med - pre_med <= LOG(1.35)
-                        and peak_med - tail_med >= LOG(1.25)):
-                    # Restart transient: short, the smoothed level
-                    # is at its peak from the very first reading and
-                    # decays clearly; a genuine spike rises to its
-                    # peak first.  (Raw readings are too noisy for
-                    # an argmax test.)
-                    if e - j <= 10:
-                        seg_curve = curve[j:e]
-                        half = max(1, len(seg_curve) // 2)
-                        if (seg_curve[0] >= max(seg_curve) - 1e-12
-                                and med(seg_curve[half:])
-                                < med(seg_curve[:half]) - LOG(1.15)):
-                            for x in range(j, e):
-                                removed[x] = True
-                            continue
-                    return "spike_recovery", onset_time(ct, j)
-                # A temporary regime excursion, not the change: skip
-                # it.  Never wipe a long stretch: it may hide a
-                # genuine change.
+            is_spike = (
+                peak_med - pre_med >= LOG(1.35)
+                and tail_med - pre_med <= LOG(1.35)
+                and (peak_med - tail_med >= LOG(1.25)
+                     or (e - j >= 10
+                         and peak_med - pre_med >= LOG(1.50))))
+            if is_spike:
+                # Restart transient: short, the smoothed level
+                # is at its peak from the very first reading and
+                # decays clearly; a genuine spike rises to its
+                # peak first.  (Raw readings are too noisy for
+                # an argmax test.)
+                if e - j <= 10:
+                    seg_curve = curve[j:e]
+                    half = max(1, len(seg_curve) // 2)
+                    if (seg_curve[0] >= max(seg_curve) - 1e-12
+                            and med(seg_curve[half:])
+                            < med(seg_curve[:half]) - LOG(1.15)):
+                        for x in range(j, e):
+                            removed[x] = True
+                        continue
+                return "spike_recovery", onset_time(ct, j)
+            if peak_med - pre_med >= LOG(1.35) \
+                    and tail_med - pre_med <= LOG(1.20):
+                # A strong peak that settled back near the pre
+                # level but matches no spike shape: a temporary
+                # regime excursion.  (A tail at 1.2-1.35x is a
+                # plateau, not a return: fall through instead.)
+                # Skip it.  Never wipe a long stretch: it may hide
+                # a genuine change.
                 if e - j <= 40:
                     for x in range(j, e):
                         removed[x] = True
@@ -281,10 +309,10 @@ def analyse(ct, cy, curve, base, at):
                     for x in range(s0, s1 + 1):
                         removed[x] = True
                 continue
-            # Otherwise the level never truly recovered (the tail
-            # stayed high): the dip under the recovery threshold was
-            # threshold-hovering noise, so fall through to the
-            # persistent-change analysis with this same onset.
+            # Otherwise fall through to the persistent-change
+            # analysis with this same onset: a weak peak may be a
+            # genuine small step, and a tail that stayed high was
+            # never a recovery at all.
         # Persistent change to the end of the series.
         post_med = med(cy[j:])
         effect = post_med - pre_med
